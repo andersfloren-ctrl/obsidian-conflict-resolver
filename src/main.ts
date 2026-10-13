@@ -1,4 +1,4 @@
-import { App, Menu, Modal, Notice, Plugin, PluginSettingTab, Setting, TFile, normalizePath, setIcon } from "obsidian";
+import { App, Menu, Modal, Notice, Plugin, PluginSettingTab, Setting, SettingDefinitionItem, TFile, normalizePath, setIcon } from "obsidian";
 import { ConflictKind, parseConflictName } from "./conflicts";
 import { DiffHunk, WordDiffSegment, createHunks, diffLines, diffWords } from "./diff";
 import { shouldShowConflictButton } from "./ui";
@@ -180,6 +180,29 @@ class ConflictResolverSettingTab extends PluginSettingTab {
       .addToggle((toggle) => toggle
         .setValue(this.plugin.settings.openResolverOnNewConflict)
         .onChange(async (value) => this.plugin.updateSettings({ ...this.plugin.settings, openResolverOnNewConflict: value })));
+  }
+
+  getSettingDefinitions(): SettingDefinitionItem<keyof PluginSettings>[] {
+    return [
+      {
+        name: "Scan on startup",
+        desc: "Update the conflict counter when Obsidian starts. Scanning never changes your files.",
+        control: { type: "toggle", key: "scanOnStartup", defaultValue: DEFAULT_SETTINGS.scanOnStartup }
+      },
+      {
+        name: "Open resolver for new conflicts",
+        desc: "Open the review window when a new sync conflict copy appears. This only opens the window; it never changes files.",
+        control: { type: "toggle", key: "openResolverOnNewConflict", defaultValue: DEFAULT_SETTINGS.openResolverOnNewConflict }
+      }
+    ];
+  }
+
+  override async setControlValue(key: string, value: unknown): Promise<void> {
+    if ((key === "scanOnStartup" || key === "openResolverOnNewConflict") && typeof value === "boolean") {
+      await this.plugin.updateSettings({ ...this.plugin.settings, [key]: value });
+      return;
+    }
+    await super.setControlValue(key, value);
   }
 }
 
@@ -415,9 +438,13 @@ class ConflictReviewModal extends Modal {
       this.fileList = this.workspace.createDiv({ cls: "conflict-resolver-file-list" });
       this.detail = this.workspace.createDiv({ cls: "conflict-resolver-detail" });
     }
+    const workspace = this.workspace;
+    const fileList = this.fileList;
+    const detail = this.detail;
+    if (!workspace || !fileList || !detail) return;
     this.introLabel?.setText(`${copyCount} conflict ${copyCount === 1 ? "copy" : "copies"} in ${groups.length} ${groups.length === 1 ? "file" : "files"}`);
-    this.workspace.toggleClass("is-single-group", groups.length === 1);
-    this.fileList.empty();
+    workspace.toggleClass("is-single-group", groups.length === 1);
+    fileList.empty();
     const groupsByName = new Map<string, ConflictGroup[]>();
     groups.forEach((group) => {
       const sameNameGroups = groupsByName.get(group.original.name) ?? [];
@@ -430,7 +457,7 @@ class ConflictReviewModal extends Modal {
       shortestUniqueFolderLabels(sameNameGroups.map((group) => group.original)).forEach((label, path) => shortFolderLabels.set(path, label));
     });
     groups.forEach((group, index) => {
-      const item = this.fileList!.createEl("button", { cls: "conflict-resolver-file" });
+      const item = fileList.createEl("button", { cls: "conflict-resolver-file" });
       item.toggleClass("is-active", index === this.selectedIndex);
       item.createDiv({ cls: "conflict-resolver-file-name", text: group.original.name });
       const shortFolderLabel = shortFolderLabels.get(group.original.path);
@@ -444,8 +471,8 @@ class ConflictReviewModal extends Modal {
     nextDetail.addClass("conflict-resolver-detail-content");
     await this.renderGroup(nextDetail, groups[this.selectedIndex]!, renderVersion);
     if (renderVersion !== this.renderVersion) return;
-    this.detail.empty();
-    this.detail.appendChild(nextDetail);
+    detail.empty();
+    detail.appendChild(nextDetail);
   }
 
   private async renderGroup(container: HTMLElement, group: ConflictGroup, renderVersion?: number): Promise<void> {

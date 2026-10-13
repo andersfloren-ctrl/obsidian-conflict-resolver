@@ -30,7 +30,7 @@
 .conflict-resolver-diff-column.is-selectable { cursor: pointer; }
 .conflict-resolver-diff-column.is-selectable:hover { border-color: var(--background-modifier-border-hover); background: var(--background-modifier-hover); }
 .conflict-resolver-diff-column.is-selectable:focus-visible { outline: 2px solid var(--interactive-accent); outline-offset: 2px; }
-.conflict-resolver-diff-column.is-selected, .conflict-resolver-diff-column.is-selected:hover { border-color: var(--interactive-accent); background: transparent !important; box-shadow: 0 0 0 1px color-mix(in srgb, var(--interactive-accent) 38%, transparent); }
+.conflict-resolver-diff-column.is-selected, .conflict-resolver-diff-column.is-selected:hover { border-color: var(--interactive-accent); background: transparent; box-shadow: 0 0 0 1px color-mix(in srgb, var(--interactive-accent) 38%, transparent); }
 .conflict-resolver-diff-title { display: flex; align-items: center; gap: 5px; padding: 6px 8px; color: var(--text-muted); font-size: var(--font-ui-smaller); border-bottom: 1px solid var(--background-modifier-border); background: var(--background-secondary); }
 .conflict-resolver-diff-title-label { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .conflict-resolver-diff-title-action { display: grid; flex: none; width: 24px; height: 24px; place-items: center; padding: 0; border: 0; background: transparent; color: var(--text-muted); box-shadow: none; }
@@ -57,7 +57,7 @@
 .conflict-resolver-custom.is-selectable { cursor: pointer; }
 .conflict-resolver-custom.is-selectable:hover { border-color: var(--background-modifier-border-hover); background: var(--background-modifier-hover); }
 .conflict-resolver-custom.is-selectable:focus-visible { outline: 2px solid var(--interactive-accent); outline-offset: 2px; }
-.conflict-resolver-custom.is-selected, .conflict-resolver-custom.is-selected:hover { border-color: var(--interactive-accent); background: transparent !important; box-shadow: 0 0 0 1px color-mix(in srgb, var(--interactive-accent) 38%, transparent); }
+.conflict-resolver-custom.is-selected, .conflict-resolver-custom.is-selected:hover { border-color: var(--interactive-accent); background: transparent; box-shadow: 0 0 0 1px color-mix(in srgb, var(--interactive-accent) 38%, transparent); }
 .conflict-resolver-custom-body { display: flex; flex: 1; flex-direction: column; min-height: 0; padding: 8px; }
 .conflict-resolver-custom-editor { display: block; box-sizing: border-box; flex: 1; width: 100%; min-height: 5.5em; margin: 0; resize: vertical; font: var(--font-text-size) var(--font-monospace); line-height: 1.45; }
 .conflict-resolver-variant-summary { margin-top: 6px; }
