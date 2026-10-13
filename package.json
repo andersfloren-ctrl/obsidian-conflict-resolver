@@ -1,14 +1,15 @@
 {
   "name": "obsidian-conflict-resolver",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "An Obsidian plugin for safely resolving sync-conflict copies.",
   "private": true,
   "main": "main.js",
   "scripts": {
     "dev": "node esbuild.config.mjs",
     "build": "tsc --noEmit --skipLibCheck && node esbuild.config.mjs production",
-    "lint": "eslint .",
-    "test": "node --import tsx --test src/**/*.test.ts"
+    "lint": "eslint . --max-warnings=0",
+    "test": "node --import tsx --test src/**/*.test.ts",
+    "check": "npm run lint && npm test && npm run build"
   },
   "license": "MIT",
   "devDependencies": {

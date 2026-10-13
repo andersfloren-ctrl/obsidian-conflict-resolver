@@ -46,7 +46,7 @@
 .conflict-resolver-diff-line.is-inline-change { background: transparent; }
 .conflict-resolver-diff-line.is-removed .conflict-resolver-diff-number { color: var(--color-red); }
 .conflict-resolver-diff-line.is-added .conflict-resolver-diff-number { color: var(--color-green); }
-.conflict-resolver-diff-word { border-radius: 2px; box-decoration-break: clone; -webkit-box-decoration-break: clone; }
+.conflict-resolver-diff-word { border-radius: 2px; }
 .conflict-resolver-diff-word.is-diff-active.is-removed { background: color-mix(in srgb, var(--color-red) 42%, transparent); color: var(--text-normal); }
 .conflict-resolver-diff-word.is-diff-active.is-added { background: color-mix(in srgb, var(--color-green) 42%, transparent); color: var(--text-normal); }
 .conflict-resolver-diff-empty { padding: 0 6px; color: var(--text-faint); }

@@ -197,13 +197,6 @@ class ConflictResolverSettingTab extends PluginSettingTab {
     ];
   }
 
-  override async setControlValue(key: string, value: unknown): Promise<void> {
-    if ((key === "scanOnStartup" || key === "openResolverOnNewConflict") && typeof value === "boolean") {
-      await this.plugin.updateSettings({ ...this.plugin.settings, [key]: value });
-      return;
-    }
-    await super.setControlValue(key, value);
-  }
 }
 
 interface VariantHunk {
@@ -342,7 +335,7 @@ function whitespaceOnlySegments(original: string, copy: string, kind: "removed" 
   const segments: WordDiffSegment[] = [];
   const add = (text: string, segmentKind: WordDiffSegment["kind"]): void => {
     if (!text) return;
-    const previous = segments.at(-1);
+    const previous = segments[segments.length - 1];
     if (previous?.kind === segmentKind) previous.text += text;
     else segments.push({ text, kind: segmentKind });
   };
@@ -467,8 +460,8 @@ class ConflictReviewModal extends Modal {
       item.createDiv({ cls: "conflict-resolver-file-status", text: `${group.copies.length} ${group.copies.length === 1 ? "copy" : "copies"} · ${group.copies.every((copy) => copy.identical) ? "duplicates" : "needs review"}` });
       item.onclick = () => { this.selectedIndex = index; void this.render(); };
     });
-    const nextDetail = document.createElement("div");
-    nextDetail.addClass("conflict-resolver-detail-content");
+    const nextDetail = detail.createDiv({ cls: "conflict-resolver-detail-content" });
+    nextDetail.detach();
     await this.renderGroup(nextDetail, groups[this.selectedIndex]!, renderVersion);
     if (renderVersion !== this.renderVersion) return;
     detail.empty();
@@ -587,13 +580,14 @@ class ConflictReviewModal extends Modal {
       };
       custom.createDiv({ cls: "conflict-resolver-diff-title", text: "Write combined text" });
       const customBody = custom.createDiv({ cls: "conflict-resolver-custom-body" });
-      customEditor = customBody.createEl("textarea", { cls: "conflict-resolver-custom-editor" });
-      customEditor.value = resolution.customTexts.get(index) ?? hunk.originalLines.join("\n");
-      customEditor.rows = 4;
-      customEditor.onfocus = () => choose(CUSTOM_TEXT_CHOICE);
-      customEditor.onkeydown = (event) => event.stopPropagation();
-      customEditor.oninput = () => {
-        resolution.customTexts.set(index, customEditor!.value);
+      const editor = customBody.createEl("textarea", { cls: "conflict-resolver-custom-editor" });
+      customEditor = editor;
+      editor.value = resolution.customTexts.get(index) ?? hunk.originalLines.join("\n");
+      editor.rows = 4;
+      editor.onfocus = () => choose(CUSTOM_TEXT_CHOICE);
+      editor.onkeydown = (event) => event.stopPropagation();
+      editor.oninput = () => {
+        resolution.customTexts.set(index, editor.value);
         this.refreshPreview();
       };
       cards.set(CUSTOM_TEXT_CHOICE, custom);
