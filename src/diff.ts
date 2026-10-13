@@ -10,6 +10,16 @@ export interface LineDiff {
   copy: DiffLine[];
 }
 
+export interface WordDiffSegment {
+  text: string;
+  kind: DiffKind;
+}
+
+export interface WordDiff {
+  original: WordDiffSegment[];
+  copy: WordDiffSegment[];
+}
+
 export interface DiffHunk {
   /** Zero-based insertion point in the original file. */
   originalStart: number;
@@ -56,6 +66,64 @@ export function diffLines(originalText: string, copyText: string): LineDiff {
     }
   }
   return { original, copy };
+}
+
+/**
+ * Splits two corresponding lines into common, removed, and added fragments.
+ * Keeping whitespace as tokens preserves the text exactly when it is rendered
+ * back into a <pre>, while only the truly changed words receive a colour.
+ */
+export function diffWords(originalText: string, copyText: string): WordDiff {
+  const left = tokenizeWords(originalText);
+  const right = tokenizeWords(copyText);
+  const matrix = Array.from({ length: left.length + 1 }, () => Array<number>(right.length + 1).fill(0));
+
+  for (let i = left.length - 1; i >= 0; i--) {
+    for (let j = right.length - 1; j >= 0; j--) {
+      matrix[i]![j] = left[i] === right[j]
+        ? matrix[i + 1]![j + 1]! + 1
+        : Math.max(matrix[i + 1]![j]!, matrix[i]![j + 1]!);
+    }
+  }
+
+  const original: WordDiffSegment[] = [];
+  const copy: WordDiffSegment[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < left.length || j < right.length) {
+    if (i < left.length && j < right.length && left[i] === right[j]) {
+      appendWordSegment(original, left[i]!, "same");
+      appendWordSegment(copy, right[j]!, "same");
+      i++; j++;
+    } else if (j < right.length && (i === left.length || matrix[i]![j + 1]! >= matrix[i + 1]![j]!)) {
+      appendWordSegment(copy, right[j]!, "added");
+      j++;
+    } else {
+      appendWordSegment(original, left[i]!, "removed");
+      i++;
+    }
+  }
+  return { original, copy };
+}
+
+function tokenizeWords(text: string): string[] {
+  // Whitespace belongs to the token that follows it. Treating every space as
+  // a separate LCS token makes the matcher align arbitrary spaces instead of
+  // meaningful words, especially when clauses are reordered.
+  const tokens: string[] = text.match(/\s*(?:[\p{L}\p{N}_]+|[^\p{L}\p{N}_\s]+)/gu) ?? [];
+  const consumed = tokens.join("").length;
+  if (consumed < text.length) {
+    const trailingWhitespace = text.slice(consumed);
+    if (tokens.length) tokens[tokens.length - 1] += trailingWhitespace;
+    else tokens.push(trailingWhitespace);
+  }
+  return tokens;
+}
+
+function appendWordSegment(segments: WordDiffSegment[], text: string, kind: DiffKind): void {
+  const previous = segments[segments.length - 1];
+  if (previous?.kind === kind) previous.text += text;
+  else segments.push({ text, kind });
 }
 
 /** Groups adjacent changed rows into the smallest useful units for a resolver UI. */

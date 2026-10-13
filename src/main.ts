@@ -1,6 +1,6 @@
 import { App, Menu, Modal, Notice, Plugin, PluginSettingTab, Setting, TFile, normalizePath, setIcon } from "obsidian";
 import { ConflictKind, parseConflictName } from "./conflicts";
-import { DiffHunk, createHunks } from "./diff";
+import { DiffHunk, WordDiffSegment, createHunks, diffLines, diffWords } from "./diff";
 import { shouldShowConflictButton } from "./ui";
 
 interface Conflict {
@@ -267,10 +267,118 @@ function copyLabel(copyIndexes: number[]): string {
   return copies.length === 1 ? `Copy ${copies[0]}` : `Copies ${copies.join(" + ")}`;
 }
 
+function folderLabel(file: TFile): string {
+  return file.parent?.path || "Vault root";
+}
+
+function shortestUniqueFolderLabels(files: TFile[]): Map<string, string> {
+  const parts = files.map((file) => folderLabel(file).split("/"));
+  const widths = parts.map(() => 1);
+  const labelAt = (index: number): string => parts[index]!.slice(-widths[index]!).join("/");
+
+  while (true) {
+    const duplicateIndexes = new Set<number>();
+    const indexesByLabel = new Map<string, number[]>();
+    files.forEach((_, index) => {
+      const indexes = indexesByLabel.get(labelAt(index)) ?? [];
+      indexes.push(index);
+      indexesByLabel.set(labelAt(index), indexes);
+    });
+    indexesByLabel.forEach((indexes) => {
+      if (indexes.length > 1) indexes.forEach((index) => duplicateIndexes.add(index));
+    });
+    if (!duplicateIndexes.size) break;
+    duplicateIndexes.forEach((index) => { widths[index] = Math.min(widths[index]! + 1, parts[index]!.length); });
+  }
+
+  return new Map(files.map((file, index) => [file.path, labelAt(index)]));
+}
+
+interface WhitespaceChange {
+  removed: string;
+  added: string;
+}
+
+function whitespaceOnlyChange(original: string, copy: string): WhitespaceChange | undefined {
+  if (original.replace(/\s/g, "") !== copy.replace(/\s/g, "")) return undefined;
+  let start = 0;
+  while (start < original.length && start < copy.length && original[start] === copy[start]) start++;
+  let originalEnd = original.length;
+  let copyEnd = copy.length;
+  while (originalEnd > start && copyEnd > start && original[originalEnd - 1] === copy[copyEnd - 1]) {
+    originalEnd--;
+    copyEnd--;
+  }
+  const removed = original.slice(start, originalEnd);
+  const added = copy.slice(start, copyEnd);
+  return removed || added ? { removed, added } : undefined;
+}
+
+function whitespaceOnlySegments(original: string, copy: string, kind: "removed" | "added"): WordDiffSegment[] | undefined {
+  if (!whitespaceOnlyChange(original, copy)) return undefined;
+  const segments: WordDiffSegment[] = [];
+  const add = (text: string, segmentKind: WordDiffSegment["kind"]): void => {
+    if (!text) return;
+    const previous = segments.at(-1);
+    if (previous?.kind === segmentKind) previous.text += text;
+    else segments.push({ text, kind: segmentKind });
+  };
+  let originalIndex = 0;
+  let copyIndex = 0;
+  let changed = false;
+  while (originalIndex < original.length || copyIndex < copy.length) {
+    if (original[originalIndex] === copy[copyIndex]) {
+      add(original[originalIndex] ?? "", "same");
+      originalIndex++;
+      copyIndex++;
+      continue;
+    }
+    let removedWhitespace = "";
+    while (/\s/.test(original[originalIndex] ?? "")) removedWhitespace += original[originalIndex++]!;
+    let addedWhitespace = "";
+    while (/\s/.test(copy[copyIndex] ?? "")) addedWhitespace += copy[copyIndex++]!;
+    if (kind === "removed" && removedWhitespace) {
+      add(removedWhitespace, "removed");
+      changed = true;
+    }
+    if (kind === "added" && addedWhitespace) {
+      add(addedWhitespace, "added");
+      changed = true;
+    }
+  }
+  return changed ? segments : undefined;
+}
+
+function wordChangeDirection(original: string, copy: string): "removed" | "added" | "replaced" {
+  const diff = diffWords(original, copy);
+  const hasRemoved = diff.original.some((segment) => segment.kind === "removed");
+  const hasAdded = diff.copy.some((segment) => segment.kind === "added");
+  if (hasRemoved && !hasAdded) return "removed";
+  if (hasAdded && !hasRemoved) return "added";
+  return "replaced";
+}
+
+function changedSectionCount(hunks: MultiwayHunk[], resolution: GroupResolution): number {
+  return hunks.filter((hunk, index) => {
+    const choice = resolution.selections.get(index) ?? "original";
+    if (choice === "original") return false;
+    const selectedLines = choice === CUSTOM_TEXT_CHOICE
+      ? (resolution.customTexts.get(index) === "" ? [] : (resolution.customTexts.get(index) ?? hunk.originalLines.join("\n")).split("\n"))
+      : (hunk.variants.get(choice) ?? hunk.originalLines);
+    return JSON.stringify(selectedLines) !== JSON.stringify(hunk.originalLines);
+  }).length;
+}
+
 class ConflictReviewModal extends Modal {
   private selectedIndex = 0;
   private readonly resolutions = new Map<string, GroupResolution>();
   private previewContext?: { original: string; hunks: MultiwayHunk[]; resolution: GroupResolution };
+  private previewMount?: HTMLElement;
+  private introLabel?: HTMLElement;
+  private workspace?: HTMLElement;
+  private fileList?: HTMLElement;
+  private detail?: HTMLElement;
+  private renderVersion = 0;
 
   constructor(app: App, private readonly plugin: ConflictResolverPlugin, private readonly onModalClose: () => void) { super(app); }
 
@@ -286,45 +394,78 @@ class ConflictReviewModal extends Modal {
   }
 
   private async render(): Promise<void> {
-    this.contentEl.empty();
+    const renderVersion = ++this.renderVersion;
     const groups = this.plugin.getConflictGroups();
     const copyCount = this.plugin.conflicts.length;
     if (!groups.length) {
+      this.contentEl.empty();
+      this.introLabel = undefined;
+      this.workspace = undefined;
+      this.fileList = undefined;
+      this.detail = undefined;
       this.contentEl.createDiv({ cls: "conflict-resolver-empty", text: "No conflict copies found. Nothing was changed." });
       return;
     }
     this.selectedIndex = Math.min(this.selectedIndex, groups.length - 1);
-    const intro = this.contentEl.createDiv({ cls: "conflict-resolver-intro" });
-    intro.createDiv({ text: `${copyCount} conflict ${copyCount === 1 ? "copy" : "copies"} in ${groups.length} ${groups.length === 1 ? "file" : "files"}` });
-    intro.createDiv({ cls: "conflict-resolver-muted", text: "Reviewing is read-only. Files change only after you confirm a resolution." });
-
-    const workspace = this.contentEl.createDiv({ cls: "conflict-resolver-workspace" });
-    workspace.toggleClass("is-single-group", groups.length === 1);
-    const list = workspace.createDiv({ cls: "conflict-resolver-file-list" });
+    if (!this.workspace || !this.fileList || !this.detail) {
+      this.contentEl.empty();
+      const intro = this.contentEl.createDiv({ cls: "conflict-resolver-intro" });
+      this.introLabel = intro.createDiv();
+      this.workspace = this.contentEl.createDiv({ cls: "conflict-resolver-workspace" });
+      this.fileList = this.workspace.createDiv({ cls: "conflict-resolver-file-list" });
+      this.detail = this.workspace.createDiv({ cls: "conflict-resolver-detail" });
+    }
+    this.introLabel?.setText(`${copyCount} conflict ${copyCount === 1 ? "copy" : "copies"} in ${groups.length} ${groups.length === 1 ? "file" : "files"}`);
+    this.workspace.toggleClass("is-single-group", groups.length === 1);
+    this.fileList.empty();
+    const groupsByName = new Map<string, ConflictGroup[]>();
+    groups.forEach((group) => {
+      const sameNameGroups = groupsByName.get(group.original.name) ?? [];
+      sameNameGroups.push(group);
+      groupsByName.set(group.original.name, sameNameGroups);
+    });
+    const shortFolderLabels = new Map<string, string>();
+    groupsByName.forEach((sameNameGroups) => {
+      if (sameNameGroups.length < 2) return;
+      shortestUniqueFolderLabels(sameNameGroups.map((group) => group.original)).forEach((label, path) => shortFolderLabels.set(path, label));
+    });
     groups.forEach((group, index) => {
-      const item = list.createEl("button", { cls: "conflict-resolver-file" });
+      const item = this.fileList!.createEl("button", { cls: "conflict-resolver-file" });
       item.toggleClass("is-active", index === this.selectedIndex);
       item.createDiv({ cls: "conflict-resolver-file-name", text: group.original.name });
+      const shortFolderLabel = shortFolderLabels.get(group.original.path);
+      if (shortFolderLabel) {
+        item.createDiv({ cls: "conflict-resolver-file-folder", text: `/${shortFolderLabel}/` });
+      }
       item.createDiv({ cls: "conflict-resolver-file-status", text: `${group.copies.length} ${group.copies.length === 1 ? "copy" : "copies"} · ${group.copies.every((copy) => copy.identical) ? "duplicates" : "needs review"}` });
       item.onclick = () => { this.selectedIndex = index; void this.render(); };
     });
-    await this.renderGroup(workspace.createDiv({ cls: "conflict-resolver-detail" }), groups[this.selectedIndex]!);
+    const nextDetail = document.createElement("div");
+    nextDetail.addClass("conflict-resolver-detail-content");
+    await this.renderGroup(nextDetail, groups[this.selectedIndex]!, renderVersion);
+    if (renderVersion !== this.renderVersion) return;
+    this.detail.empty();
+    this.detail.appendChild(nextDetail);
   }
 
-  private async renderGroup(container: HTMLElement, group: ConflictGroup): Promise<void> {
+  private async renderGroup(container: HTMLElement, group: ConflictGroup, renderVersion?: number): Promise<void> {
     const heading = container.createDiv({ cls: "conflict-resolver-heading" });
     heading.createDiv({ cls: "conflict-resolver-path", text: group.original.path });
-    heading.createDiv({ cls: "conflict-resolver-muted", text: `${group.copies.length} conflict ${group.copies.length === 1 ? "copy" : "copies"} are compared below. Identical alternatives are grouped together.` });
+    heading.createDiv({ cls: "conflict-resolver-heading-spacer" });
     const openActions = heading.createDiv({ cls: "conflict-resolver-actions conflict-resolver-open-actions" });
     const openOriginal = openActions.createEl("button", { text: "Open original" });
     openOriginal.onclick = () => void this.app.workspace.getLeaf(false).openFile(group.original);
     const openCopy = openActions.createEl("button", { text: "Open conflict copy…" });
     openCopy.onclick = (event) => {
+      if (group.copies.length === 1) {
+        void this.app.workspace.getLeaf(false).openFile(group.copies[0]!.copy);
+        return;
+      }
       const menu = new Menu();
       group.copies.forEach((conflict, index) => {
         menu.addItem((item) => {
           item
-            .setTitle(`Copy ${index + 1}: ${conflict.copy.name}`)
+            .setTitle(`Copy ${index + 1}: ${conflict.copy.name} · ${folderLabel(conflict.copy)}`)
             .onClick(() => {
               void this.app.workspace.getLeaf(false).openFile(conflict.copy);
             });
@@ -343,9 +484,8 @@ class ConflictReviewModal extends Modal {
     const variants = group.copies.map((copy, index) => ({ path: copy.copy.path, text: copyTexts[index]! }));
     const hunks = createMultiwayHunks(original, variants);
     const resolution = this.getResolution(group);
-    container.createDiv({ cls: "conflict-resolver-message", text: `${hunks.length} sections contain alternatives from ${group.copies.length} conflict ${group.copies.length === 1 ? "copy" : "copies"}. Click one variant in each section; the preview updates immediately.` });
     this.renderHunks(container, group, hunks, resolution);
-    this.renderPreview(container, original, hunks, resolution);
+    this.renderPreview(container, original, hunks, resolution, renderVersion);
     this.renderFinalAction(container, group, hunks, resolution);
   }
 
@@ -374,7 +514,7 @@ class ConflictReviewModal extends Modal {
       const choice = resolution.selections.get(index) ?? "original";
       const cards = new Map<string, HTMLElement>();
       let customEditor: HTMLTextAreaElement | null = null;
-      let updateChoiceNote = (): void => undefined;
+      let updateDiffHighlights = (): void => undefined;
       const choose = (selection: string) => {
         resolution.selections.set(index, selection);
         cards.forEach((card, key) => {
@@ -382,7 +522,7 @@ class ConflictReviewModal extends Modal {
           card.toggleClass("is-selected", selected);
           card.setAttribute("aria-pressed", String(selected));
         });
-        updateChoiceNote();
+        updateDiffHighlights();
         this.refreshPreview();
       };
       const editAsCustom = (lines: string[]) => {
@@ -393,11 +533,18 @@ class ConflictReviewModal extends Modal {
         }
         choose(CUSTOM_TEXT_CHOICE);
       };
-      const originalTitle = variants.originalCopyIndexes.length
-        ? `Original (same as ${copyLabel(variants.originalCopyIndexes).toLowerCase()})`
-        : "Original (currently saved)";
-      cards.set("original", this.renderHunkColumn(comparison, originalTitle, hunk.originalLines, "removed", hunk.originalStart + 1, choice === "original", () => choose("original"), () => editAsCustom(hunk.originalLines)));
-      variants.alternatives.forEach((variant) => cards.set(variant.choice, this.renderHunkColumn(comparison, copyLabel(variant.copyIndexes), variant.lines, "added", hunk.originalStart + 1, choice === variant.choice, () => choose(variant.choice), () => editAsCustom(variant.lines))));
+      cards.set("original", this.renderHunkColumn(comparison, "Current saved text", hunk.originalLines, "removed", undefined, hunk.originalStart + 1, choice === "original", () => choose("original"), () => editAsCustom(hunk.originalLines)));
+      variants.alternatives.forEach((variant) => cards.set(variant.choice, this.renderHunkColumn(
+        comparison,
+        `Use ${copyLabel(variant.copyIndexes)}`,
+        variant.lines,
+        "added",
+        hunk.originalLines,
+        hunk.originalStart + 1,
+        choice === variant.choice,
+        () => choose(variant.choice),
+        () => editAsCustom(variant.lines)
+      )));
       const custom = comparison.createDiv({ cls: "conflict-resolver-diff-column conflict-resolver-custom" });
       custom.addClass("is-selectable");
       custom.toggleClass("is-selected", choice === CUSTOM_TEXT_CHOICE);
@@ -411,9 +558,8 @@ class ConflictReviewModal extends Modal {
         event.preventDefault();
         choose(CUSTOM_TEXT_CHOICE);
       };
-      custom.createDiv({ cls: "conflict-resolver-diff-title", text: "Custom text" });
+      custom.createDiv({ cls: "conflict-resolver-diff-title", text: "Write combined text" });
       const customBody = custom.createDiv({ cls: "conflict-resolver-custom-body" });
-      customBody.createDiv({ cls: "conflict-resolver-muted", text: "Write or paste a combined version. An empty selected editor removes this section." });
       customEditor = customBody.createEl("textarea", { cls: "conflict-resolver-custom-editor" });
       customEditor.value = resolution.customTexts.get(index) ?? hunk.originalLines.join("\n");
       customEditor.rows = 4;
@@ -424,43 +570,113 @@ class ConflictReviewModal extends Modal {
         this.refreshPreview();
       };
       cards.set(CUSTOM_TEXT_CHOICE, custom);
-      const explanation = block.createDiv({ cls: "conflict-resolver-choice-note" });
-      updateChoiceNote = () => {
-        const selectedChoice = resolution.selections.get(index) ?? "original";
-        const selectedVariant = variants.alternatives.find((variant) => variant.choice === selectedChoice);
-        explanation.setText(selectedChoice === "original"
-          ? variants.originalCopyIndexes.length
-            ? `The original text remains; it is also used by ${copyLabel(variants.originalCopyIndexes).toLowerCase()}.`
-            : "The original text remains in the saved file."
-          : selectedChoice === CUSTOM_TEXT_CHOICE
-            ? "Your custom text will be saved for this section."
-            : `Text shared by ${copyLabel(selectedVariant?.copyIndexes ?? []).toLowerCase()} will be saved for this section.`);
+      updateDiffHighlights = () => {
+        cards.forEach((card, cardChoice) => {
+          const isPotentialCopyComparison = cardChoice !== "original" && cardChoice !== CUSTOM_TEXT_CHOICE;
+          card.querySelectorAll<HTMLElement>(".conflict-resolver-diff-word").forEach((word) => {
+            word.toggleClass("is-diff-active", isPotentialCopyComparison);
+          });
+        });
       };
-      updateChoiceNote();
+      updateDiffHighlights();
     });
   }
 
-  private renderPreview(container: HTMLElement, original: string, hunks: MultiwayHunk[], resolution: GroupResolution): void {
+  private renderPreview(container: HTMLElement, original: string, hunks: MultiwayHunk[], resolution: GroupResolution, renderVersion?: number): void {
+    if (renderVersion !== undefined && renderVersion !== this.renderVersion) return;
     this.previewContext = { original, hunks, resolution };
-    const selectedCount = [...resolution.selections.values()].filter((choice) => choice !== "original").length;
+    this.previewMount = container.createDiv({ cls: "conflict-resolver-preview-mount" });
+    this.renderPreviewContent(this.previewMount, original, hunks, resolution);
+  }
+
+  private renderPreviewContent(container: HTMLElement, original: string, hunks: MultiwayHunk[], resolution: GroupResolution): void {
+    const selectedCount = changedSectionCount(hunks, resolution);
+    const result = applyMultiwayResolutions(original, hunks, resolution.selections, resolution.customTexts);
     const preview = container.createDiv({ cls: "conflict-resolver-preview" });
-    preview.createDiv({ cls: "conflict-resolver-preview-title", text: `Saved result preview${selectedCount ? ` · ${selectedCount} section${selectedCount === 1 ? "" : "s"} changed` : " · original unchanged"}` });
-    preview.createEl("pre", { cls: "conflict-resolver-preview-code", text: applyMultiwayResolutions(original, hunks, resolution.selections, resolution.customTexts) });
+    preview.createDiv({ cls: "conflict-resolver-preview-title", text: `Result to save in the original file${selectedCount ? ` · ${selectedCount} section${selectedCount === 1 ? "" : "s"} will change` : " · original remains unchanged"}` });
+    const resultCode = preview.createEl("pre", { cls: "conflict-resolver-preview-code" });
+    this.renderResultText(resultCode, original, result, selectedCount > 0);
+    if (!selectedCount) preview.createDiv({ cls: "conflict-resolver-preview-no-changes", text: "No text will be added or removed." });
   }
 
   private refreshPreview(): void {
     if (!this.previewContext) return;
     const { original, hunks, resolution } = this.previewContext;
-    const selectedCount = [...resolution.selections.values()].filter((choice) => choice !== "original").length;
-    this.contentEl.querySelector<HTMLElement>(".conflict-resolver-preview-title")?.setText(`Saved result preview${selectedCount ? ` · ${selectedCount} section${selectedCount === 1 ? "" : "s"} changed` : " · original unchanged"}`);
-    this.contentEl.querySelector<HTMLElement>(".conflict-resolver-preview-code")?.setText(applyMultiwayResolutions(original, hunks, resolution.selections, resolution.customTexts));
+    if (!this.previewMount) return;
+    this.previewMount.empty();
+    this.renderPreviewContent(this.previewMount, original, hunks, resolution);
+  }
+
+  private renderResultText(container: HTMLElement, original: string, result: string, markAdditions: boolean): void {
+    const diff = diffLines(original, result);
+    const renderFullRow = (line: string, kind: "same" | "removed" | "added") => {
+      const resultRow = container.createSpan({ cls: `conflict-resolver-preview-result-row is-${kind}` });
+      if (kind !== "same") resultRow.createSpan({ cls: `conflict-resolver-preview-result-marker is-${kind}`, text: kind === "removed" ? "− " : "+ " });
+      this.renderWordSegments(resultRow, [{ text: line || " ", kind }], markAdditions && kind !== "same");
+      resultRow.createSpan({ text: "\n" });
+    };
+    const renderInlineSegments = (segments: WordDiffSegment[], kind: "removed" | "added") => {
+      const resultRow = container.createSpan({ cls: `conflict-resolver-preview-result-row is-inline-change is-${kind}` });
+      resultRow.createSpan({ cls: `conflict-resolver-preview-result-marker is-${kind}`, text: kind === "removed" ? "− " : "+ " });
+      this.renderWordSegments(resultRow, segments, true);
+      resultRow.createSpan({ text: "\n" });
+    };
+    const renderInlineChange = (line: string, comparison: string, kind: "removed" | "added") => renderInlineSegments(
+      kind === "removed" ? diffWords(line, comparison).original : diffWords(comparison, line).copy,
+      kind
+    );
+    let row = 0;
+    while (row < diff.original.length) {
+      if (diff.original[row]!.kind === "same" && diff.copy[row]!.kind === "same") {
+        renderFullRow(diff.copy[row]!.text, "same");
+        row++;
+        continue;
+      }
+      const removed: string[] = [];
+      const added: string[] = [];
+      while (row < diff.original.length && (diff.original[row]!.kind !== "same" || diff.copy[row]!.kind !== "same")) {
+        if (diff.original[row]!.kind === "removed") removed.push(diff.original[row]!.text);
+        if (diff.copy[row]!.kind === "added") added.push(diff.copy[row]!.text);
+        row++;
+      }
+      const rows = Math.max(removed.length, added.length);
+      for (let index = 0; index < rows; index++) {
+        const oldLine = removed[index];
+        const newLine = added[index];
+        if (!markAdditions) {
+          if (newLine !== undefined) renderFullRow(newLine, "same");
+          continue;
+        }
+        if (oldLine !== undefined && newLine !== undefined) {
+          const whitespace = whitespaceOnlyChange(oldLine, newLine);
+          if (whitespace) {
+            const removedSegments = whitespaceOnlySegments(oldLine, newLine, "removed");
+            const addedSegments = whitespaceOnlySegments(oldLine, newLine, "added");
+            if (removedSegments) renderInlineSegments(removedSegments, "removed");
+            if (addedSegments) renderInlineSegments(addedSegments, "added");
+            continue;
+          }
+          const direction = wordChangeDirection(oldLine, newLine);
+          if (direction === "removed") {
+            renderInlineChange(oldLine, newLine, "removed");
+            continue;
+          }
+          if (direction === "added") {
+            renderInlineChange(newLine, oldLine, "added");
+            continue;
+          }
+        }
+        if (oldLine !== undefined) renderFullRow(oldLine, "removed");
+        if (newLine !== undefined) renderFullRow(newLine, "added");
+      }
+    }
   }
 
   private renderFinalAction(container: HTMLElement, group: ConflictGroup, hunks: MultiwayHunk[], resolution: GroupResolution): void {
     const actions = container.createDiv({ cls: "conflict-resolver-final-actions" });
-    const apply = actions.createEl("button", { cls: "mod-cta", text: `Apply resolution and remove ${group.copies.length} conflict ${group.copies.length === 1 ? "copy" : "copies"}` });
+    const apply = actions.createEl("button", { cls: "mod-cta", text: `Save result and move ${group.copies.length} conflict ${group.copies.length === 1 ? "copy" : "copies"} to Trash` });
     apply.onclick = () => {
-      const changed = [...resolution.selections.values()].filter((choice) => choice !== "original").length;
+      const changed = changedSectionCount(hunks, resolution);
       new ResolutionConfirmModal(this.app, group, changed, async () => {
         if (hunks.length) await this.plugin.resolveGroup(group, hunks, resolution.selections, resolution.customTexts);
         else await this.plugin.removeGroupCopies(group);
@@ -468,7 +684,6 @@ class ConflictReviewModal extends Modal {
         await this.render();
       }).open();
     };
-    actions.createDiv({ cls: "conflict-resolver-muted", text: `You will confirm before ${group.copies.length === 1 ? "the copy is" : "the copies are"} moved to the trash.` });
   }
 
   private renderHunkColumn(
@@ -476,6 +691,7 @@ class ConflictReviewModal extends Modal {
     title: string,
     lines: string[],
     kind: "added" | "removed",
+    comparisonLines: string[] | undefined,
     startLine: number,
     selected: boolean,
     onSelect: () => void,
@@ -511,15 +727,134 @@ class ConflictReviewModal extends Modal {
       event.stopPropagation();
       onEditAsCustom();
     };
-    const code = column.createEl("pre", { cls: `conflict-resolver-diff-code is-${kind}` });
+    const code = column.createEl("pre", { cls: "conflict-resolver-diff-code" });
+    if (kind === "added" && comparisonLines !== undefined) {
+      this.renderCopyComparison(code, comparisonLines, lines, startLine);
+      return column;
+    }
     if (!lines.length) code.createDiv({ cls: "conflict-resolver-diff-empty", text: "(no text)" });
     lines.forEach((line, index) => {
-      const row = code.createDiv({ cls: `conflict-resolver-diff-line is-${kind}` });
+      const row = code.createDiv({ cls: "conflict-resolver-diff-line" });
       row.createSpan({ cls: "conflict-resolver-diff-number", text: String(startLine + index) });
-      row.createSpan({ cls: "conflict-resolver-diff-text", text: line || " " });
+      const text = row.createSpan({ cls: "conflict-resolver-diff-text" });
+      const otherLine = comparisonLines?.[index];
+      const segments: WordDiffSegment[] = comparisonLines === undefined
+        ? [{ text: line || " ", kind: "same" }]
+        : otherLine === undefined
+          ? [{ text: line || " ", kind }]
+          : kind === "removed"
+            ? diffWords(line, otherLine).original
+            : diffWords(otherLine, line).copy;
+      this.renderWordSegments(text, segments);
     });
     return column;
   }
+
+  private renderCopyComparison(container: HTMLElement, originalLines: string[], copyLines: string[], startLine: number): void {
+    if (!originalLines.length) {
+      copyLines.forEach((line, index) => this.renderCopyComparisonRow(container, "+", startLine + index, line, "added"));
+      return;
+    }
+    if (!copyLines.length) {
+      originalLines.forEach((line, index) => this.renderCopyComparisonRow(container, "−", startLine + index, line, "removed"));
+      return;
+    }
+    const diff = diffLines(originalLines.join("\n"), copyLines.join("\n"));
+    let originalLine = startLine;
+    let copyLine = startLine;
+    let row = 0;
+    while (row < diff.original.length) {
+      const oldLine = diff.original[row]!;
+      const newLine = diff.copy[row]!;
+      if (oldLine.kind === "same" && newLine.kind === "same") {
+        this.renderCopyComparisonRow(container, " ", copyLine, newLine.text, "same");
+        originalLine++;
+        copyLine++;
+        row++;
+        continue;
+      }
+      const removed: Array<{ line: string; lineNumber: number }> = [];
+      const added: Array<{ line: string; lineNumber: number }> = [];
+      while (row < diff.original.length && (diff.original[row]!.kind !== "same" || diff.copy[row]!.kind !== "same")) {
+        const changedOriginal = diff.original[row]!;
+        const changedCopy = diff.copy[row]!;
+        if (changedOriginal.kind === "removed") {
+          removed.push({ line: changedOriginal.text, lineNumber: originalLine });
+          originalLine++;
+        }
+        if (changedCopy.kind === "added") {
+          added.push({ line: changedCopy.text, lineNumber: copyLine });
+          copyLine++;
+        }
+        row++;
+      }
+      const rows = Math.max(removed.length, added.length);
+      for (let index = 0; index < rows; index++) {
+        const original = removed[index];
+        const copy = added[index];
+        if (original && copy) {
+          const whitespace = whitespaceOnlyChange(original.line, copy.line);
+          if (whitespace) {
+            this.renderWhitespaceChangeRows(container, original.lineNumber, copy.lineNumber, original.line, copy.line);
+            continue;
+          }
+          const direction = wordChangeDirection(original.line, copy.line);
+          if (direction === "removed") {
+            this.renderCopyInlineChangeRow(container, "−", original.lineNumber, original.line, copy.line, "removed");
+            continue;
+          }
+          if (direction === "added") {
+            this.renderCopyInlineChangeRow(container, "+", copy.lineNumber, copy.line, original.line, "added");
+            continue;
+          }
+        }
+        if (original) this.renderCopyComparisonRow(container, "−", original.lineNumber, original.line, "removed");
+        if (copy) this.renderCopyComparisonRow(container, "+", copy.lineNumber, copy.line, "added");
+      }
+    }
+  }
+
+  private renderCopyComparisonRow(container: HTMLElement, marker: string, lineNumber: number, line: string, kind: "same" | "removed" | "added"): void {
+    const row = container.createDiv({ cls: `conflict-resolver-diff-line is-${kind}` });
+    row.createSpan({ cls: "conflict-resolver-diff-number", text: `${marker} ${lineNumber}` });
+    const text = row.createSpan({ cls: "conflict-resolver-diff-text" });
+    const segments: WordDiffSegment[] = [{ text: line || " ", kind }];
+    this.renderWordSegments(text, segments, kind !== "same");
+  }
+
+  private renderCopyInlineChangeRow(container: HTMLElement, marker: string, lineNumber: number, line: string, comparison: string, kind: "removed" | "added"): void {
+    this.renderCopyInlineSegmentsRow(
+      container,
+      marker,
+      lineNumber,
+      kind === "removed" ? diffWords(line, comparison).original : diffWords(comparison, line).copy,
+      kind
+    );
+  }
+
+  private renderCopyInlineSegmentsRow(container: HTMLElement, marker: string, lineNumber: number, segments: WordDiffSegment[], kind: "removed" | "added"): void {
+    const row = container.createDiv({ cls: `conflict-resolver-diff-line is-inline-change is-${kind}` });
+    row.createSpan({ cls: "conflict-resolver-diff-number", text: `${marker} ${lineNumber}` });
+    const text = row.createSpan({ cls: "conflict-resolver-diff-text" });
+    this.renderWordSegments(text, segments, true);
+  }
+
+  private renderWhitespaceChangeRows(container: HTMLElement, originalLineNumber: number, copyLineNumber: number, originalLine: string, copyLine: string): void {
+    const removedSegments = whitespaceOnlySegments(originalLine, copyLine, "removed");
+    const addedSegments = whitespaceOnlySegments(originalLine, copyLine, "added");
+    if (removedSegments) this.renderCopyInlineSegmentsRow(container, "−", originalLineNumber, removedSegments, "removed");
+    if (addedSegments) this.renderCopyInlineSegmentsRow(container, "+", copyLineNumber, addedSegments, "added");
+  }
+
+  private renderWordSegments(container: HTMLElement, segments: WordDiffSegment[], active = false): void {
+    segments.forEach((segment) => {
+      container.createSpan({
+        cls: segment.kind === "same" ? "" : `conflict-resolver-diff-word is-${segment.kind}${active ? " is-diff-active" : ""}`,
+        text: segment.text || " "
+      });
+    });
+  }
+
 }
 
 class ResolutionConfirmModal extends Modal {
@@ -531,17 +866,17 @@ class ResolutionConfirmModal extends Modal {
   ) { super(app); }
 
   onOpen(): void {
-    this.titleEl.setText("Apply this resolution?");
+    this.titleEl.setText("Confirm saved result");
     this.contentEl.createDiv({ cls: "conflict-resolver-confirm-summary", text: this.changedSections
-      ? `${this.changedSections} selected ${this.changedSections === 1 ? "section" : "sections"} will be written to the original file.`
-      : "The original file will stay exactly as it is." });
+      ? `${this.changedSections} ${this.changedSections === 1 ? "section will" : "sections will"} be changed in the original file.`
+      : "The original file stays exactly as it is; only the duplicate conflict copies will be moved to Trash." });
     const changes = this.contentEl.createDiv({ cls: "conflict-resolver-confirm-list" });
-    changes.createDiv({ text: `Original: ${this.group.original.path}` });
-    this.group.copies.forEach((conflict) => changes.createDiv({ text: `Moved to trash: ${conflict.copy.path}` }));
+    changes.createDiv({ text: `Save result to: ${this.group.original.path}` });
+    this.group.copies.forEach((conflict) => changes.createDiv({ text: `Move to Trash: ${conflict.copy.path}` }));
     const actions = this.contentEl.createDiv({ cls: "conflict-resolver-actions" });
     const cancel = actions.createEl("button", { text: "Cancel" });
     cancel.onclick = () => this.close();
-    const confirm = actions.createEl("button", { cls: "mod-warning", text: `Apply & move ${this.group.copies.length} ${this.group.copies.length === 1 ? "copy" : "copies"} to trash` });
+    const confirm = actions.createEl("button", { cls: "mod-warning", text: `Save result & move ${this.group.copies.length} ${this.group.copies.length === 1 ? "copy" : "copies"} to Trash` });
     confirm.onclick = () => void this.perform(confirm, cancel);
   }
 
