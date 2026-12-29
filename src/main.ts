@@ -1,4 +1,4 @@
-import { App, Menu, Modal, Notice, Plugin, PluginSettingTab, Setting, SettingDefinitionItem, TFile, normalizePath, setIcon } from "obsidian";
+import { App, Menu, Modal, Notice, Plugin, PluginSettingTab, Setting, SettingDefinitionItem, TFile, debounce, normalizePath, setIcon } from "obsidian";
 import { ConflictKind, parseConflictName } from "./conflicts";
 import { DiffHunk, WordDiffSegment, createHunks, diffLines, diffWords } from "./diff";
 import { shouldShowConflictButton } from "./ui";
@@ -52,9 +52,12 @@ export default class ConflictResolverPlugin extends Plugin {
     this.addSettingTab(new ConflictResolverSettingTab(this.app, this));
     this.addCommand({ id: "scan-conflicts", name: "Scan for sync conflicts", callback: () => this.scanAndShow() });
     this.addCommand({ id: "resolve-safe-conflicts", name: "Delete identical conflict copies", callback: () => this.deleteIdentical() });
-    this.registerEvent(this.app.vault.on("create", () => void this.scan({ alertOnNewConflicts: this.isReadyForConflictAlerts })));
-    this.registerEvent(this.app.vault.on("rename", () => void this.scan({ alertOnNewConflicts: this.isReadyForConflictAlerts })));
+    const scheduleScan = debounce(() => void this.scan({ alertOnNewConflicts: this.isReadyForConflictAlerts }), 500, true);
+    this.register(() => scheduleScan.cancel());
     this.app.workspace.onLayoutReady(() => {
+      // Obsidian emits "create" for every existing file while the vault loads, so only listen once the layout is ready.
+      this.registerEvent(this.app.vault.on("create", () => scheduleScan()));
+      this.registerEvent(this.app.vault.on("rename", () => scheduleScan()));
       this.mountFileExplorerButton();
       if (this.settings.scanOnStartup) void this.scan().finally(() => { this.isReadyForConflictAlerts = true; });
       else this.isReadyForConflictAlerts = true;
