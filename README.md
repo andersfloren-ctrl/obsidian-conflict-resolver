@@ -34,6 +34,7 @@ For every candidate, the plugin also requires a file with the original name in t
 - Detects common `conflict` and `conflicted copy` filename patterns.
 - Adds a conflict counter to the bottom of Obsidian's File Explorer only when unresolved conflicts exist.
 - Resolves one conflict file at a time.
+- Opens the original and a conflict copy side by side in a split view for manual editing.
 - Shows only changed text blocks, rather than the complete file.
 - Lets you choose independently for every changed block:
   - **Keep main** keeps the version from the original file.
