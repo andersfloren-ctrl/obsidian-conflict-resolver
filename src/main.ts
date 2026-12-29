@@ -468,6 +468,19 @@ class ConflictReviewModal extends Modal {
     detail.appendChild(nextDetail);
   }
 
+  /** Opens the original (left) and the conflict copy (right) in a new tab, then closes the resolver. */
+  private async openInSplitView(original: TFile, copy: TFile): Promise<void> {
+    try {
+      const { workspace } = this.app;
+      const left = workspace.getLeaf("tab");
+      await left.openFile(original);
+      await workspace.createLeafBySplit(left, "vertical").openFile(copy);
+      this.close();
+    } catch (error) {
+      new Notice(`Could not open split view: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   private async renderGroup(container: HTMLElement, group: ConflictGroup, renderVersion?: number): Promise<void> {
     const heading = container.createDiv({ cls: "conflict-resolver-heading" });
     heading.createDiv({ cls: "conflict-resolver-path", text: group.original.path });
@@ -489,6 +502,22 @@ class ConflictReviewModal extends Modal {
             .onClick(() => {
               void this.app.workspace.getLeaf(false).openFile(conflict.copy);
             });
+        });
+      });
+      menu.showAtMouseEvent(event);
+    };
+    const openSplit = openActions.createEl("button", { text: group.copies.length === 1 ? "Open in split view" : "Open in split view…" });
+    openSplit.onclick = (event) => {
+      if (group.copies.length === 1) {
+        void this.openInSplitView(group.original, group.copies[0]!.copy);
+        return;
+      }
+      const menu = new Menu();
+      group.copies.forEach((conflict, index) => {
+        menu.addItem((item) => {
+          item
+            .setTitle(`Copy ${index + 1}: ${conflict.copy.name} · ${folderLabel(conflict.copy)}`)
+            .onClick(() => void this.openInSplitView(group.original, conflict.copy));
         });
       });
       menu.showAtMouseEvent(event);
