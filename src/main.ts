@@ -1,4 +1,4 @@
-import { App, Menu, Modal, Notice, Plugin, PluginSettingTab, Setting, SettingDefinitionItem, TFile, debounce, normalizePath, setIcon } from "obsidian";
+import { App, Menu, Modal, Notice, Platform, Plugin, PluginSettingTab, Setting, SettingDefinitionItem, TFile, debounce, normalizePath, setIcon } from "obsidian";
 import { ConflictKind, parseConflictName } from "./conflicts";
 import { DiffHunk, WordDiffSegment, createHunks, diffLines, diffWords } from "./diff";
 import { shouldShowConflictButton } from "./ui";
@@ -388,6 +388,10 @@ function changedSectionCount(hunks: MultiwayHunk[], resolution: GroupResolution)
   }).length;
 }
 
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(Math.max(value, min), max);
+}
+
 class ConflictReviewModal extends Modal {
   private selectedIndex = 0;
   private readonly resolutions = new Map<string, GroupResolution>();
@@ -404,7 +408,36 @@ class ConflictReviewModal extends Modal {
   onOpen(): void {
     this.modalEl.addClass("conflict-resolver-modal");
     this.titleEl.setText("Resolve sync conflicts");
+    if (!Platform.isMobile) this.makeMovable();
     void this.render();
+  }
+
+  /** Lets the window be dragged by its title and keeps the note behind it visible and clickable. */
+  private makeMovable(): void {
+    const handle = this.titleEl;
+    this.containerEl.addClass("conflict-resolver-floating");
+    handle.addClass("conflict-resolver-drag-handle");
+    let offset = { x: 0, y: 0 };
+    let drag: { pointerX: number; pointerY: number; x: number; y: number; rect: DOMRect } | null = null;
+    handle.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      drag = { pointerX: event.clientX, pointerY: event.clientY, ...offset, rect: handle.getBoundingClientRect() };
+      handle.setPointerCapture(event.pointerId);
+    });
+    handle.addEventListener("pointermove", (event) => {
+      if (!drag) return;
+      // Keep part of the title on screen so the window can always be dragged back.
+      const { rect } = drag;
+      const dx = clamp(event.clientX - drag.pointerX, 120 - rect.right, handle.win.innerWidth - 120 - rect.left);
+      const dy = clamp(event.clientY - drag.pointerY, 40 - rect.top, handle.win.innerHeight - 40 - rect.top);
+      // Whole pixels keep the text sharp.
+      offset = { x: Math.round(drag.x + dx), y: Math.round(drag.y + dy) };
+      this.modalEl.setCssStyles({ left: `${offset.x}px`, top: `${offset.y}px` });
+    });
+    const stop = () => { drag = null; };
+    handle.addEventListener("pointerup", stop);
+    handle.addEventListener("pointercancel", stop);
   }
 
   onClose(): void {

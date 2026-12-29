@@ -2,6 +2,10 @@
 .conflict-resolver-footer.is-hidden { display: none; }
 .conflict-resolver-footer button { width: 100%; justify-content: center; }
 .modal.conflict-resolver-modal { width: min(1100px, calc(100vw - 48px)); max-width: 1100px; }
+.modal-container.conflict-resolver-floating { pointer-events: none; }
+.modal-container.conflict-resolver-floating .modal-bg { opacity: 0 !important; pointer-events: none; }
+.modal-container.conflict-resolver-floating .modal { position: relative; pointer-events: auto; box-shadow: var(--shadow-l); }
+.conflict-resolver-drag-handle { cursor: move; user-select: none; touch-action: none; }
 .conflict-resolver-empty { color: var(--text-muted); font-size: var(--font-ui-small); text-align: center; padding: 36px 12px; }
 .conflict-resolver-intro { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; margin-bottom: 12px; }
 .conflict-resolver-muted { color: var(--text-muted); font-size: var(--font-ui-smaller); }
